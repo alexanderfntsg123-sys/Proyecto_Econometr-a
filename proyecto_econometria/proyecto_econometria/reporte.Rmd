@@ -1,0 +1,317 @@
+---
+title: "Determinantes de la producción manufacturera y elasticidades del sector industrial en México, 2024"
+author: "María Fernanda Yañez Obregón, Nataly Pamela Ramírez Cano y Alexander Fuentes Gómez"
+date: "Econometría II · Proyecto del segundo parcial"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    theme: flatly
+    df_print: kable
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 10, fig.height = 4.5)
+paquetes <- c("xml2", "car", "lmtest", "sandwich", "nortest", "knitr")
+for (p in paquetes) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+library(xml2); library(car); library(lmtest); library(sandwich); library(nortest); library(knitr)
+options(scipen = 999)
+dir.create("resultados", showWarnings = FALSE)
+```
+
+> Reporte reproducible del proyecto. Para regenerarlo: abrir `proyecto_econometria.Rproj` en RStudio, abrir `reporte.Rmd` y presionar **Knit**. El botón *Code* de cada bloque muestra el código de R utilizado.
+
+Temas del curso que cubre el análisis:
+
+| Tema | Sección |
+|---|---|
+| Transformaciones (logaritmos) | 2 y 3 |
+| Regresión lineal múltiple | 4 |
+| Modelo de regresión para medir elasticidades | 4 |
+| Pruebas de hipótesis (t, F, restricciones lineales, supuestos; normalidad con Shapiro-Wilk, Jarque-Bera y Kolmogorov-Smirnov) | 4 y 5 |
+| Intervalos de confianza (puntual y promedio) | 6 |
+
+# Datos
+
+**Fuente:** Encuesta Mensual de la Industria Manufacturera (EMIM), serie 2018, INEGI. Tabulado nacional por clase de actividad SCIAN (6 dígitos), enero a diciembre de 2024, descargado en dos archivos ([liga al tabulado](https://www.inegi.org.mx/app/tabulados/pxwebv2/pxweb/es/EMIM/EMIM/EMIM_NACIONAL_0.px/)).
+
+```{r lectura}
+# El INEGI entrega un XML de Excel con código HTML pegado al final:
+# se recorta en </Workbook> y se lee celda por celda.
+leer_emim <- function(archivo) {
+  r <- readBin(archivo, "raw", file.info(archivo)$size)
+  pos <- grepRaw("</Workbook>", r, fixed = TRUE)
+  r <- r[1:(pos + nchar("</Workbook>") - 1)]
+  if (identical(r[1:3], as.raw(c(0xef, 0xbb, 0xbf)))) r <- r[-(1:3)]
+  doc <- xml_ns_strip(read_xml(r, encoding = "UTF-8"))
+  leer_fila <- function(fila) {
+    valores <- character(0)
+    for (c in xml_find_all(fila, "./Cell")) {
+      idx <- xml_attr(c, "Index")
+      if (!is.na(idx)) while (length(valores) < as.integer(idx) - 1) valores <- c(valores, NA)
+      dato <- xml_find_first(c, "./Data")
+      valores <- c(valores, if (inherits(dato, "xml_missing")) NA else xml_text(dato))
+    }
+    valores
+  }
+  tabla <- lapply(xml_find_all(doc, "//Row"), leer_fila)
+  meses <- tabla[[5]][-(1:3)]
+  registros <- list(); variable <- NA
+  for (f in tabla[-(1:5)]) {
+    if (length(f) < 4 || is.na(f[3])) next
+    if (!is.na(f[1])) variable <- f[1]
+    registros[[length(registros) + 1]] <- data.frame(
+      variable = variable, scian = f[3], mes = meses,
+      valor = suppressWarnings(as.numeric(f[4:(3 + length(meses))])),  # ND/NC -> NA
+      stringsAsFactors = FALSE)
+  }
+  do.call(rbind, registros)
+}
+
+emim <- rbind(leer_emim("datos/EMIM_2024_ene-jun.xml"),
+              leer_emim("datos/EMIM_2024_jul-dic.xml"))
+emim$var <- NA
+emim$var[grepl("^-Personal ocupado total", emim$variable)] <- "personal"
+emim$var[grepl("^-Horas trabajadas por el personal ocupado total", emim$variable)] <- "horas"
+emim$var[grepl("^-Remuneraciones pagadas al personal ocupado", emim$variable)] <- "remuneraciones"
+emim$var[grepl("^-Total de valor de producci", emim$variable)] <- "produccion"
+emim <- emim[!is.na(emim$var) & grepl("^[0-9]{6} ", emim$scian), ]
+```
+
+```{r variables, echo = FALSE}
+kable(data.frame(
+  Variable = c("Valor de producción", "Personal ocupado", "Horas trabajadas", "Horas por trabajador", "Remuneración media"),
+  Símbolo = c("Y", "L", "H", "H/L", "W"),
+  Construcción = c("Suma de los 12 meses", "Promedio de los 12 meses", "Suma de los 12 meses",
+                   "H × 1,000 / L", "Remuneraciones anuales / L"),
+  Unidad = c("Miles de pesos", "Personas", "Miles de horas", "Horas por persona al año", "Miles de pesos por trabajador")),
+  caption = "Tabla 1. Variables del modelo")
+```
+
+# Construcción de la base y transformación logarítmica
+
+Los flujos (producción, horas y remuneraciones) se suman en el año; el personal ocupado, que es un acervo, se promedia. Se eliminan las clases con algún mes confidencial.
+
+```{r base}
+anual <- function(v, f) {
+  x <- emim[emim$var == v, ]
+  r <- tapply(x$valor, x$scian, function(z) if (length(z) == 12 && all(!is.na(z))) f(z) else NA)
+  r[sort(names(r))]
+}
+datos <- data.frame(scian = sort(unique(emim$scian)),
+                    produccion = as.numeric(anual("produccion", sum)),
+                    horas = as.numeric(anual("horas", sum)),
+                    remuneraciones = as.numeric(anual("remuneraciones", sum)),
+                    personal = as.numeric(anual("personal", mean)),
+                    stringsAsFactors = FALSE)
+datos$rem_media <- datos$remuneraciones / datos$personal
+datos$horas_por_trab <- datos$horas * 1000 / datos$personal
+n_total <- nrow(datos)
+eliminadas <- datos$scian[!complete.cases(datos) |
+                          apply(datos[, c("produccion","horas","remuneraciones","personal")] <= 0, 1, any)]
+datos <- datos[!(datos$scian %in% eliminadas), ]
+
+# Transformación logarítmica
+datos$lnY  <- log(datos$produccion)
+datos$lnL  <- log(datos$personal)
+datos$lnH  <- log(datos$horas)
+datos$lnHL <- log(datos$horas_por_trab)
+datos$lnW  <- log(datos$rem_media)
+write.csv(datos, "resultados/base_final.csv", row.names = FALSE, fileEncoding = "UTF-8")
+```
+
+Clases en los archivos: **`r n_total`**. Eliminadas por datos confidenciales: **`r length(eliminadas)`** (`r paste(eliminadas, collapse = "; ")`). Observaciones finales: **`r nrow(datos)`**.
+
+# Análisis exploratorio
+
+```{r descriptiva}
+descriptiva <- function(x) c(Media = mean(x), Mediana = median(x), `Desv. est.` = sd(x),
+                             Mínimo = min(x), Máximo = max(x))
+tab_desc <- t(sapply(datos[, c("produccion","personal","horas","rem_media","horas_por_trab")], descriptiva))
+rownames(tab_desc) <- c("Valor de producción (miles de pesos)", "Personal ocupado (personas)",
+                        "Horas trabajadas (miles de horas)", "Remuneración media (miles de pesos)",
+                        "Horas por trabajador al año")
+write.csv(round(tab_desc, 2), "resultados/tabla1_descriptiva.csv", fileEncoding = "UTF-8")
+kable(tab_desc, digits = 2, format.args = list(big.mark = ","),
+      caption = "Tabla 2. Estadística descriptiva")
+```
+
+```{r histogramas, fig.cap = "Figura 1. Valor de producción en niveles y en logaritmos"}
+graf_hist <- function() {
+  par(mfrow = c(1, 2))
+  hist(datos$produccion / 1e6, breaks = 30, col = "grey75", border = "white",
+       main = "Valor de producción", xlab = "Miles de millones de pesos", ylab = "Frecuencia")
+  hist(datos$lnY, breaks = 30, col = "steelblue", border = "white",
+       main = "Logaritmo del valor de producción", xlab = "ln(producción)", ylab = "Frecuencia")
+}
+graf_hist()
+png("resultados/fig1_histogramas.png", width = 1600, height = 800, res = 150); graf_hist(); invisible(dev.off())
+```
+
+```{r dispersion, fig.height = 3.8, fig.cap = "Figura 2. Logaritmo de la producción contra cada variable explicativa"}
+graf_disp <- function() {
+  par(mfrow = c(1, 3))
+  etiquetas <- c(lnL = "ln(personal ocupado)", lnHL = "ln(horas por trabajador)", lnW = "ln(remuneración media)")
+  for (v in names(etiquetas)) {
+    plot(datos[[v]], datos$lnY, pch = 19, col = adjustcolor("steelblue", 0.6),
+         xlab = etiquetas[v], ylab = "ln(valor de producción)")
+    abline(lm(datos$lnY ~ datos[[v]]), col = "firebrick", lwd = 2)
+  }
+}
+graf_disp()
+png("resultados/fig2_dispersion.png", width = 1800, height = 600, res = 150); graf_disp(); invisible(dev.off())
+```
+
+```{r correlaciones}
+correlaciones <- cor(datos[, c("lnY","lnL","lnH","lnHL","lnW")])
+write.csv(round(correlaciones, 3), "resultados/tabla_correlaciones.csv", fileEncoding = "UTF-8")
+kable(correlaciones, digits = 3, caption = "Tabla 3. Correlaciones entre las variables en logaritmos")
+```
+
+# Regresión lineal múltiple y elasticidades
+
+<div style="text-align:center; font-size:1.1em; font-style:italic; margin:12px 0;">
+Modelo 1 (horas totales): ln Y<sub>i</sub> = β<sub>0</sub> + β<sub>1</sub> ln L<sub>i</sub> + β<sub>2</sub> ln H<sub>i</sub> + β<sub>3</sub> ln W<sub>i</sub> + u<sub>i</sub><br><br>
+Modelo 2 (horas por trabajador): ln Y<sub>i</sub> = γ<sub>0</sub> + γ<sub>1</sub> ln L<sub>i</sub> + γ<sub>2</sub> ln (H/L)<sub>i</sub> + γ<sub>3</sub> ln W<sub>i</sub> + u<sub>i</sub>
+</div>
+
+El modelo 2 contiene la misma información que el 1 (γ<sub>1</sub> = β<sub>1</sub> + β<sub>2</sub> y γ<sub>2</sub> = β<sub>2</sub>), pero sin la colinealidad entre personal y horas totales. En un modelo log-log cada coeficiente es una elasticidad: el cambio porcentual de Y ante un cambio de 1% en la variable, con lo demás constante.
+
+```{r modelos}
+m1 <- lm(lnY ~ lnL + lnH + lnW, data = datos)
+m2 <- lm(lnY ~ lnL + lnHL + lnW, data = datos)
+vc_rob <- vcovHC(m2, type = "HC1")
+
+estrellas <- function(p) ifelse(p < 0.01, "***", ifelse(p < 0.05, "**", ifelse(p < 0.1, "*", "")))
+resumen_modelo <- function(m, vc = vcov(m)) {
+  b <- coef(m); se <- sqrt(diag(vc)); p <- 2 * pt(-abs(b / se), df.residual(m))
+  data.frame(Coeficiente = round(b, 4), `Error est.` = round(se, 4), t = round(b / se, 3),
+             `p-valor` = format.pval(p, digits = 3, eps = 0.0001), Signif. = estrellas(p), check.names = FALSE)
+}
+tab2 <- list(modelo1 = resumen_modelo(m1), modelo2 = resumen_modelo(m2),
+             modelo2_robusto = resumen_modelo(m2, vc_rob))
+for (n in names(tab2)) write.csv(tab2[[n]], paste0("resultados/tabla2_", n, ".csv"), fileEncoding = "UTF-8")
+kable(tab2$modelo1, caption = "Tabla 4a. Modelo 1: horas totales")
+kable(tab2$modelo2, caption = "Tabla 4b. Modelo 2: horas por trabajador")
+kable(tab2$modelo2_robusto, caption = "Tabla 4c. Modelo 2 con errores estándar robustos (HC1)")
+```
+
+```{r ajuste}
+s2 <- summary(m2)
+ajuste <- data.frame(
+  Medida = c("R²", "R² ajustado", "Estadístico F", "p-valor de F", "Observaciones"),
+  Valor = c(round(s2$r.squared, 4), round(s2$adj.r.squared, 4), round(s2$fstatistic[1], 2),
+            signif(pf(s2$fstatistic[1], s2$fstatistic[2], s2$fstatistic[3], lower.tail = FALSE), 3),
+            nobs(m2)))
+write.csv(ajuste, "resultados/tabla2_ajuste.csv", row.names = FALSE, fileEncoding = "UTF-8")
+kable(ajuste, caption = "Tabla 5. Ajuste del modelo 2 y prueba F global (H₀: γ₁ = γ₂ = γ₃ = 0)")
+```
+
+```{r vif}
+vifs <- data.frame(Variable = c("ln L", "ln H (modelo 1) / ln(H/L) (modelo 2)", "ln W"),
+                   `VIF modelo 1` = round(vif(m1), 2), `VIF modelo 2` = round(vif(m2), 2),
+                   check.names = FALSE, row.names = NULL)
+kable(vifs, caption = "Tabla 6. Multicolinealidad: factor de inflación de la varianza (problema serio si VIF > 10)")
+```
+
+# Pruebas de hipótesis y supuestos
+
+Regla de decisión: se rechaza H<sub>0</sub> si el p-valor es menor que 0.05.
+
+```{r pruebas}
+rce     <- linearHypothesis(m2, "lnL = 1")                   # equivale a b1 + b2 = 1 en el modelo 1
+rce_rob <- linearHypothesis(m2, "lnL = 1", vcov. = vc_rob)
+w_unit  <- linearHypothesis(m2, "lnW = 1")
+bp <- bptest(m2)
+sw <- shapiro.test(residuals(m2))
+# Jarque-Bera: JB = n/6 * (S^2 + (K - 3)^2 / 4) ~ chi-cuadrada con 2 g.l.
+e <- residuals(m2); n_e <- length(e); ec <- e - mean(e)
+asimetria <- mean(ec^3) / mean(ec^2)^1.5
+curtosis  <- mean(ec^4) / mean(ec^2)^2
+jb_est <- n_e / 6 * (asimetria^2 + (curtosis - 3)^2 / 4)
+jb_p   <- pchisq(jb_est, df = 2, lower.tail = FALSE)
+# Kolmogorov-Smirnov (residuos estandarizados) y con corrección de Lilliefors
+ks  <- ks.test((e - mean(e)) / sd(e), "pnorm")
+lil <- lillie.test(e)
+tab3 <- data.frame(
+  Prueba = c("Rendimientos constantes a escala del trabajo", "Rendimientos constantes, errores robustos",
+             "Elasticidad unitaria de la remuneración media", "Heterocedasticidad (Breusch-Pagan)",
+             "Normalidad de los residuos (Shapiro-Wilk)", "Normalidad de los residuos (Jarque-Bera)",
+             "Normalidad de los residuos (Kolmogorov-Smirnov)",
+             "Normalidad de los residuos (Kolmogorov-Smirnov, corrección de Lilliefors)"),
+  `Hipótesis nula` = c("β₁ + β₂ = 1 (γ₁ = 1)", "γ₁ = 1", "γ₃ = 1", "Varianza constante",
+                       "Residuos normales", "Residuos normales", "Residuos normales", "Residuos normales"),
+  Estadístico = round(c(rce$F[2], rce_rob$F[2], w_unit$F[2], bp$statistic, sw$statistic,
+                        jb_est, ks$statistic, lil$statistic), 4),
+  `p-valor` = signif(c(rce$`Pr(>F)`[2], rce_rob$`Pr(>F)`[2], w_unit$`Pr(>F)`[2], bp$p.value, sw$p.value,
+                       jb_p, ks$p.value, lil$p.value), 4),
+  check.names = FALSE)
+tab3$`Decisión al 5%` <- ifelse(tab3$`p-valor` < 0.05, "Se rechaza H₀", "No se rechaza H₀")
+write.csv(tab3, "resultados/tabla3_pruebas.csv", row.names = FALSE, fileEncoding = "UTF-8")
+kable(tab3, caption = "Tabla 7. Pruebas de hipótesis y de supuestos (modelo 2)")
+```
+
+Componentes de Jarque-Bera: asimetría de los residuos = **`r round(asimetria, 3)`** (0 en una normal) y curtosis = **`r round(curtosis, 3)`** (3 en una normal).
+
+```{r residuos, fig.cap = "Figura 3. Diagnóstico de los residuos del modelo 2"}
+graf_res <- function() {
+  par(mfrow = c(1, 2))
+  plot(fitted(m2), residuals(m2), pch = 19, col = adjustcolor("steelblue", 0.6),
+       xlab = "Valores ajustados de ln(producción)", ylab = "Residuos", main = "Residuos contra ajustados")
+  abline(h = 0, lty = 2)
+  qqnorm(residuals(m2), pch = 19, col = adjustcolor("steelblue", 0.6), main = "Gráfica Q-Q de los residuos",
+         xlab = "Cuantiles teóricos (normal)", ylab = "Cuantiles de los residuos")
+  qqline(residuals(m2), col = "firebrick", lwd = 2)
+}
+graf_res()
+png("resultados/fig3_residuos.png", width = 1600, height = 800, res = 150); graf_res(); invisible(dev.off())
+```
+
+# Intervalos de confianza
+
+## Intervalos de las elasticidades
+
+```{r ic_coef}
+ic_coef <- cbind(Estimación = coef(m2), confint(m2, level = 0.95))
+write.csv(round(ic_coef, 4), "resultados/tabla4a_ic_elasticidades.csv", fileEncoding = "UTF-8")
+kable(ic_coef, digits = 4, caption = "Tabla 8. Intervalos de confianza al 95% (modelo 2)")
+```
+
+## Intervalos de predicción: promedio y puntual
+
+* **Promedio** (`interval = "confidence"`): rango de la producción media de las clases con esas características.
+* **Puntual o individual** (`interval = "prediction"`): rango para una clase concreta; es más ancho porque incluye el error propio de esa clase.
+
+Escenarios: una clase típica (valores medianos de L, H/L y W) y la misma clase con 10% más personal. Las predicciones se regresan de logaritmos a pesos con la función exponencial.
+
+```{r ic_pred}
+tipica <- data.frame(lnL = median(datos$lnL), lnHL = median(datos$lnHL), lnW = median(datos$lnW))
+nuevo  <- rbind(tipica, transform(tipica, lnL = lnL + log(1.10)))
+prom   <- predict(m2, nuevo, interval = "confidence", level = 0.95)
+indiv  <- predict(m2, nuevo, interval = "prediction", level = 0.95)
+a_millones <- function(x) round(exp(x) / 1000, 1)
+tab4b <- data.frame(
+  Escenario = c("Clase típica (medianas)", "Clase típica con 10% más personal"),
+  Predicción = a_millones(prom[, "fit"]),
+  `Promedio inf.` = a_millones(prom[, "lwr"]), `Promedio sup.` = a_millones(prom[, "upr"]),
+  `Puntual inf.` = a_millones(indiv[, "lwr"]), `Puntual sup.` = a_millones(indiv[, "upr"]),
+  check.names = FALSE)
+write.csv(tab4b, "resultados/tabla4b_ic_predicciones.csv", row.names = FALSE, fileEncoding = "UTF-8")
+kable(tab4b, format.args = list(big.mark = ","),
+      caption = "Tabla 9. Producción anual esperada e intervalos al 95% (millones de pesos)")
+```
+
+# Anexo: salida completa de R
+
+```{r anexo, class.source = "fold-show"}
+summary(m1)
+summary(m2)
+coeftest(m2, vcov. = vc_rob)
+```
+
+---
+
+Fuente de los datos: INEGI, Encuesta Mensual de la Industria Manufacturera (EMIM). Elaboración propia en `r R.version.string`.
